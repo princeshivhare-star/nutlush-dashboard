@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import type { FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
 import {
   Search, Plus, X, Check, ChevronDown, ChevronUp, Edit3, Trash2,
@@ -9,10 +10,39 @@ import {
 import SignOutButton from "./SignOutButton";
 
 type Status = "pending" | "delivered" | "cancelled";
-type Delivery = { id: string; subscriber_id: string; date: string; qty: number; status: Status; note: string };
-type Subscriber = { id: string; name: string; mobile: string; address: string; product: string; delivery_days: string; deliveries: Delivery[] };
+
+type Delivery = {
+  id: string;
+  subscriber_id: string;
+  date: string;
+  qty: number;
+  status: Status;
+  note: string;
+};
+
+type Subscriber = {
+  id: string;
+  name: string;
+  mobile: string;
+  address: string;
+  product: string;
+  delivery_days: string | null;
+  deliveries: Delivery[];
+};
+
+type NewSubscriberForm = {
+  name: string;
+  mobile: string;
+  address: string;
+  product: string;
+  startDate: string;
+  weekdays: [number] | [number, number];
+  count: number;
+  qty: number;
+};
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
 const STATUS_STYLE: Record<Status, { bg: string; fg: string; label: string }> = {
   pending: { bg: "#FCF1DC", fg: "#8C6B1F", label: "Pending" },
   delivered: { bg: "#E4F3E8", fg: "#2E7D4F", label: "Delivered" },
@@ -20,19 +50,58 @@ const STATUS_STYLE: Record<Status, { bg: string; fg: string; label: string }> = 
 };
 
 function addDays(dateStr: string, days: number) {
-  const d = new Date(dateStr);
-  d.setDate(d.getDate() + days);
-  return d.toISOString().slice(0, 10);
+  const date = new Date(`${dateStr}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
 }
+
 function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
 }
-function generateDates(startDate: string, weekdayIndex: number, count: number) {
+
+function generateDates(startDate: string, weekdays: number[], count: number) {
+  const days = new Set(weekdays);
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(startDate) ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    days.size === 0 ||
+    [...days].some((day) => !Number.isInteger(day) || day < 0 || day > 6)
+  ) {
+    return [];
+  }
+
+  const cursor = new Date(`${startDate}T00:00:00.000Z`);
+  if (
+    Number.isNaN(cursor.getTime()) ||
+    cursor.toISOString().slice(0, 10) !== startDate
+  ) {
+    return [];
+  }
+
   const dates: string[] = [];
-  let cursor = startDate;
-  while (new Date(cursor).getDay() !== weekdayIndex) cursor = addDays(cursor, 1);
-  for (let i = 0; i < count; i++) dates.push(addDays(cursor, i * 7));
+  while (dates.length < count && cursor.getUTCFullYear() <= 9999) {
+    if (days.has(cursor.getUTCDay())) {
+      dates.push(cursor.toISOString().slice(0, 10));
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
   return dates;
+}
+
+function getTwiceWeeklyDays(schedule: Subscriber["delivery_days"]) {
+  const match = /^Twice a week \((\w{3}), (\w{3})\)$/.exec(schedule ?? "");
+  if (!match) return null;
+
+  const firstDay = WEEKDAYS.indexOf(match[1]);
+  const secondDay = WEEKDAYS.indexOf(match[2]);
+  if (firstDay < 0 || secondDay < 0 || firstDay === secondDay) return null;
+
+  return [firstDay, secondDay];
 }
 
 export default function Dashboard({ userEmail }: { userEmail: string }) {
@@ -44,16 +113,20 @@ export default function Dashboard({ userEmail }: { userEmail: string }) {
   const [showAdd, setShowAdd] = useState(false);
   const [showInvite, setShowInvite] = useState(false);
   const [editingSub, setEditingSub] = useState<Subscriber | null>(null);
+  const [dashboardError, setDashboardError] = useState("");
+  const extendingSubscribers = useRef(new Set<string>());
 
   const loadData = useCallback(async () => {
     const [{ data: subRows }, { data: delRows }] = await Promise.all([
       supabase.from("subscribers").select("*").order("created_at", { ascending: false }),
       supabase.from("deliveries").select("*").order("date", { ascending: true }),
     ]);
+
     const merged: Subscriber[] = (subRows || []).map((s: any) => ({
       ...s,
       deliveries: (delRows || []).filter((d: any) => d.subscriber_id === s.id),
     }));
+
     setSubs(merged);
     setLoading(false);
   }, [supabase]);
@@ -81,15 +154,48 @@ export default function Dashboard({ userEmail }: { userEmail: string }) {
   }
 
   async function addDeliveryDate(sub: Subscriber) {
-    const last = sub.deliveries[sub.deliveries.length - 1];
-    const nextDate = last ? addDays(last.date, 7) : todayISO();
-    const { data } = await supabase
-      .from("deliveries")
-      .insert({ subscriber_id: sub.id, date: nextDate, qty: 1, status: "pending", note: "" })
-      .select("*")
-      .single();
-    if (data) {
-      setSubs((prev) => prev.map((s) => s.id === sub.id ? { ...s, deliveries: [...s.deliveries, data] } : s));
+    if (extendingSubscribers.current.has(sub.id)) return;
+    extendingSubscribers.current.add(sub.id);
+    setDashboardError("");
+
+    try {
+      const weekdays = getTwiceWeeklyDays(sub.delivery_days);
+      const last = sub.deliveries[sub.deliveries.length - 1];
+      let nextDate = last ? addDays(last.date, 7) : todayISO();
+
+      if (weekdays) {
+        const latestDate = sub.deliveries.reduce(
+          (latest, delivery) => delivery.date > latest ? delivery.date : latest,
+          ""
+        );
+        const startDate = latestDate ? addDays(latestDate, 1) : todayISO();
+        [nextDate] = generateDates(startDate, weekdays, 1);
+      }
+
+      if (!nextDate) {
+        setDashboardError("Couldn't find the next delivery date.");
+        return;
+      }
+
+      const { data, error } = await supabase
+        .from("deliveries")
+        .insert({ subscriber_id: sub.id, date: nextDate, qty: 1, status: "pending", note: "" })
+        .select("*")
+        .single();
+
+      if (error || !data) {
+        setDashboardError("Couldn't confirm the new delivery date. Refresh the dashboard before trying again.");
+        return;
+      }
+
+      setSubs((prev) => prev.map((s) => s.id === sub.id
+        ? { ...s, deliveries: [...s.deliveries, data] }
+        : s
+      ));
+    } catch {
+      setDashboardError("Couldn't confirm the new delivery date. Refresh the dashboard before trying again.");
+    } finally {
+      extendingSubscribers.current.delete(sub.id);
     }
   }
 
@@ -100,27 +206,74 @@ export default function Dashboard({ userEmail }: { userEmail: string }) {
     await supabase.from("deliveries").delete().eq("id", delivery.id);
   }
 
-  async function saveNewSubscriber(form: {
-    name: string; mobile: string; address: string; product: string;
-    startDate: string; weekday: number; count: number; qty: number;
-  }) {
-    const { data: sub } = await supabase
+  async function saveNewSubscriber(form: NewSubscriberForm) {
+    const dates = generateDates(form.startDate, form.weekdays, form.count);
+    if (
+      dates.length === 0 ||
+      dates.length !== form.count ||
+      !Number.isFinite(form.qty) ||
+      form.qty <= 0 ||
+      new Set(form.weekdays).size !== form.weekdays.length
+    ) {
+      return "Enter a valid start date, delivery days, quantity, and delivery count.";
+    }
+
+    const deliveryDays = form.weekdays.length === 1
+      ? `Weekly (${WEEKDAYS[form.weekdays[0]]})`
+      : `Twice a week (${form.weekdays.map((day) => WEEKDAYS[day]).join(", ")})`;
+
+    setDashboardError("");
+
+    const { data: sub, error: subscriberError } = await supabase
       .from("subscribers")
       .insert({
-        name: form.name, mobile: form.mobile, address: form.address, product: form.product,
-        delivery_days: `Weekly (${WEEKDAYS[form.weekday]})`,
+        name: form.name,
+        mobile: form.mobile,
+        address: form.address,
+        product: form.product,
+        delivery_days: deliveryDays,
       })
       .select("*")
       .single();
-    if (!sub) return;
 
-    const dates = generateDates(form.startDate, form.weekday, form.count);
-    const rows = dates.map((date) => ({ subscriber_id: sub.id, date, qty: form.qty, status: "pending" as Status, note: "" }));
-    const { data: deliveries } = await supabase.from("deliveries").insert(rows).select("*");
+    if (subscriberError || !sub) {
+      setShowAdd(false);
+      setDashboardError("Couldn't confirm that the subscriber was saved. Refresh the dashboard before trying again.");
+      return;
+    }
 
-    setSubs((prev) => [{ ...sub, deliveries: deliveries || [] }, ...prev]);
-    setExpanded((e) => ({ ...e, [sub.id]: true }));
-    setShowAdd(false);
+    const rows = dates.map((date) => ({
+      subscriber_id: sub.id,
+      date,
+      qty: form.qty,
+      status: "pending" as const,
+      note: "",
+    }));
+
+    const showDeliverySaveError = () => {
+      setSubs((prev) => [{ ...sub, deliveries: [] }, ...prev]);
+      setExpanded((prev) => ({ ...prev, [sub.id]: true }));
+      setShowAdd(false);
+      setDashboardError("The subscriber was saved, but the delivery schedule could not be confirmed. Refresh and check this subscriber before adding more dates.");
+    };
+
+    try {
+      const { data: deliveries, error: deliveryError } = await supabase
+        .from("deliveries")
+        .insert(rows)
+        .select("*");
+
+      if (deliveryError || !deliveries || deliveries.length !== rows.length) {
+        showDeliverySaveError();
+        return;
+      }
+
+      setSubs((prev) => [{ ...sub, deliveries }, ...prev]);
+      setExpanded((prev) => ({ ...prev, [sub.id]: true }));
+      setShowAdd(false);
+    } catch {
+      showDeliverySaveError();
+    }
   }
 
   async function saveEditedSubscriber(form: { id: string; name: string; mobile: string; address: string; product: string }) {
@@ -139,7 +292,6 @@ export default function Dashboard({ userEmail }: { userEmail: string }) {
   return (
     <div className="min-h-screen bg-cream px-6 py-7">
       <div className="max-w-3xl mx-auto">
-
         <div className="flex items-center justify-between mb-1">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-full bg-green-soft flex items-center justify-center">
@@ -166,7 +318,8 @@ export default function Dashboard({ userEmail }: { userEmail: string }) {
           <div className="flex items-center gap-2 border border-line rounded-xl px-3.5 py-2 bg-white flex-1">
             <Search size={15} className="text-inksoft" />
             <input
-              value={query} onChange={(e) => setQuery(e.target.value)}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
               placeholder="Search by name or mobile"
               className="border-none outline-none text-sm flex-1 bg-transparent"
             />
@@ -175,6 +328,8 @@ export default function Dashboard({ userEmail }: { userEmail: string }) {
             <Plus size={15} /> Add subscriber
           </button>
         </div>
+
+        {dashboardError && <p role="alert" className="mb-4 text-sm text-coral">{dashboardError}</p>}
 
         {loading ? (
           <div className="text-center text-inksoft text-sm py-16">Loading…</div>
@@ -234,6 +389,9 @@ function SubscriberCard({ sub, isOpen, onToggle, onEdit, onDelete, onCycle, onUp
       {isOpen && (
         <div className="border-t border-line px-4.5 pt-2.5 pb-4" style={{ padding: "10px 18px 16px" }}>
           <div className="text-xs text-inksoft mb-2.5 flex items-center gap-1.5"><MapPin size={12} /> {sub.address}</div>
+          {getTwiceWeeklyDays(sub.delivery_days) && (
+            <div className="text-xs text-inksoft mb-2.5">{sub.delivery_days}</div>
+          )}
           <div className="flex flex-col gap-1.5">
             {sub.deliveries.map((d: Delivery) => (
               <div key={d.id} className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg bg-cream">
@@ -275,43 +433,141 @@ function Tick({ status, onCycle }: { status: Status; onCycle: () => void }) {
   );
 }
 
-function SubscriberModal({ onClose, onSave }: any) {
+function SubscriberModal({ onClose, onSave }: {
+  onClose: () => void;
+  onSave: (form: NewSubscriberForm) => Promise<string | void>;
+}) {
   const [name, setName] = useState("");
   const [mobile, setMobile] = useState("");
   const [address, setAddress] = useState("");
   const [product, setProduct] = useState("8L Almond Milk Subscription");
-  const [startDate, setStartDate] = useState(todayISO());
-  const [weekday, setWeekday] = useState(new Date().getDay());
+  const [startDate, setStartDate] = useState(todayISO);
+  const [weekday, setWeekday] = useState(() => new Date().getDay());
+  const [twiceWeekly, setTwiceWeekly] = useState(false);
+  const [secondWeekday, setSecondWeekday] = useState("");
   const [count, setCount] = useState(7);
   const [qty, setQty] = useState(1);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const saveInProgress = useRef(false);
 
-  function submit(e: React.FormEvent) {
+  function close() {
+    if (!saveInProgress.current) onClose();
+  }
+
+  async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!name || !mobile || !address) return;
-    onSave({ name, mobile, address, product, startDate, weekday: Number(weekday), count: Number(count), qty: Number(qty) });
+    if (saveInProgress.current) return;
+    setError("");
+
+    let weekdays: NewSubscriberForm["weekdays"] = [weekday];
+    if (twiceWeekly) {
+      const secondDay = Number(secondWeekday);
+      if (secondWeekday === "" || secondDay === weekday) {
+        setError("Choose two different delivery days.");
+        return;
+      }
+      weekdays = [weekday, secondDay];
+    }
+
+    saveInProgress.current = true;
+    setSaving(true);
+
+    try {
+      const validationError = await onSave({
+        name, mobile, address, product, startDate, weekdays, count, qty,
+      });
+      if (validationError) setError(validationError);
+    } catch {
+      setError("Couldn't confirm that the subscriber was saved. Refresh the dashboard before trying again.");
+    } finally {
+      saveInProgress.current = false;
+      setSaving(false);
+    }
   }
 
   return (
-    <ModalShell onClose={onClose} title="Add paid subscriber">
-      <form onSubmit={submit} className="flex flex-col gap-3">
-        <Field label="Customer name"><input required value={name} onChange={(e) => setName(e.target.value)} className={inputCls} /></Field>
-        <Field label="Mobile number"><input required value={mobile} onChange={(e) => setMobile(e.target.value)} className={inputCls} /></Field>
-        <Field label="Address"><input required value={address} onChange={(e) => setAddress(e.target.value)} className={inputCls} /></Field>
-        <Field label="Product"><input value={product} onChange={(e) => setProduct(e.target.value)} className={inputCls} /></Field>
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Start date"><input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className={inputCls} /></Field>
-          <Field label="Delivery day">
-            <select value={weekday} onChange={(e) => setWeekday(Number(e.target.value))} className={inputCls}>
-              {WEEKDAYS.map((w, i) => <option key={i} value={i}>{w}</option>)}
-            </select>
-          </Field>
-          <Field label="Qty per delivery (L)"><input type="number" step="0.1" value={qty} onChange={(e) => setQty(Number(e.target.value))} className={inputCls} /></Field>
-          <Field label="Number of deliveries"><input type="number" value={count} onChange={(e) => setCount(Number(e.target.value))} className={inputCls} /></Field>
-        </div>
-        <div className="flex justify-end gap-2.5 mt-3">
-          <button type="button" onClick={onClose} className="border border-line rounded-lg px-4 py-2 text-sm font-semibold bg-white">Cancel</button>
-          <button type="submit" className="bg-green text-white rounded-lg px-4 py-2 text-sm font-semibold">Add subscriber</button>
-        </div>
+    <ModalShell onClose={close} title="Add paid subscriber">
+      <form onSubmit={submit}>
+        <fieldset disabled={saving} className="flex min-w-0 flex-col gap-3 disabled:opacity-70">
+          <Field label="Customer name"><input required value={name} onChange={(e) => setName(e.target.value)} className={inputCls} /></Field>
+          <Field label="Mobile number"><input required value={mobile} onChange={(e) => setMobile(e.target.value)} className={inputCls} /></Field>
+          <Field label="Address"><input required value={address} onChange={(e) => setAddress(e.target.value)} className={inputCls} /></Field>
+          <Field label="Product"><input value={product} onChange={(e) => setProduct(e.target.value)} className={inputCls} /></Field>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Start date">
+              <input required type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className={inputCls} />
+            </Field>
+
+            <Field label="Delivery frequency">
+              <select
+                value={twiceWeekly ? "twice-weekly" : "weekly"}
+                onChange={(e) => {
+                  setTwiceWeekly(e.target.value === "twice-weekly");
+                  setSecondWeekday("");
+                  setError("");
+                }}
+                className={inputCls}
+              >
+                <option value="weekly">Once a week</option>
+                <option value="twice-weekly">Twice a week</option>
+              </select>
+            </Field>
+
+            <Field label={twiceWeekly ? "First delivery day" : "Delivery day"}>
+              <select
+                value={weekday}
+                onChange={(e) => {
+                  const nextDay = Number(e.target.value);
+                  setWeekday(nextDay);
+                  if (secondWeekday === String(nextDay)) setSecondWeekday("");
+                  setError("");
+                }}
+                className={inputCls}
+              >
+                {WEEKDAYS.map((day, index) => <option key={day} value={index}>{day}</option>)}
+              </select>
+            </Field>
+
+            {twiceWeekly && (
+              <Field label="Second delivery day">
+                <select
+                  required
+                  value={secondWeekday}
+                  onChange={(e) => {
+                    setSecondWeekday(e.target.value);
+                    setError("");
+                  }}
+                  className={inputCls}
+                >
+                  <option value="">Select a day</option>
+                  {WEEKDAYS.map((day, index) => (
+                    <option key={day} value={index} disabled={index === weekday}>{day}</option>
+                  ))}
+                </select>
+              </Field>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Qty per delivery (L)">
+              <input required type="number" min="0.1" step="0.1" value={qty} onChange={(e) => setQty(Number(e.target.value))} className={inputCls} />
+            </Field>
+            <Field label="Number of deliveries">
+              <input required type="number" min="1" step="1" value={count} onChange={(e) => setCount(Number(e.target.value))} className={inputCls} />
+            </Field>
+          </div>
+
+          {error && <p role="alert" className="text-xs text-coral">{error}</p>}
+
+          <div className="flex justify-end gap-2.5 mt-3">
+            <button type="button" onClick={close} className="border border-line rounded-lg px-4 py-2 text-sm font-semibold bg-white">Cancel</button>
+            <button type="submit" className="bg-green text-white rounded-lg px-4 py-2 text-sm font-semibold">
+              {saving ? "Saving…" : "Add subscriber"}
+            </button>
+          </div>
+        </fieldset>
       </form>
     </ModalShell>
   );
@@ -323,7 +579,7 @@ function EditModal({ sub, onClose, onSave }: any) {
   const [address, setAddress] = useState(sub.address);
   const [product, setProduct] = useState(sub.product);
 
-  function submit(e: React.FormEvent) {
+  function submit(e: FormEvent) {
     e.preventDefault();
     onSave({ id: sub.id, name, mobile, address, product });
   }
@@ -354,7 +610,7 @@ function InviteModal({ onClose, supabase }: any) {
     supabase.from("team_members").select("email").then(({ data }: any) => setMembers(data || []));
   }, [supabase]);
 
-  async function addMember(e: React.FormEvent) {
+  async function addMember(e: FormEvent) {
     e.preventDefault();
     setStatus("saving");
     const { error } = await supabase.from("team_members").insert({ email: email.trim().toLowerCase() });
@@ -372,7 +628,7 @@ function InviteModal({ onClose, supabase }: any) {
   return (
     <ModalShell onClose={onClose} title="Team access">
       <p className="text-xs text-inksoft mb-3">
-        Anyone added here can sign in with a magic link sent to their email — no password to share.
+        Anyone added here can sign in with a magic link sent to their email.
       </p>
       <form onSubmit={addMember} className="flex gap-2 mb-4">
         <input type="email" required placeholder="teammate@nutlush.in" value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls + " flex-1"} />
